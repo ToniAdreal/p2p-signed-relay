@@ -1,0 +1,3 @@
+# Security
+
+This is a demo-grade, in-process P2P relay. Envelopes are authenticated with Ed25519 signatures, replay-protected by per-sender nonce windows, and rate-limited per sender — that is the message-integrity *shape*, not a production P2P security story: there is no transport encryption, no DHT or NAT traversal, no key rotation or revocation, and all state (peer tables, replay windows, buckets) lives in process memory and is lost on restart. A valid signature proves which key produced an envelope, not that its payload is honest. Do not use this relay to carry production traffic or production keys.
