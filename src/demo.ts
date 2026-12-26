@@ -8,7 +8,9 @@ let now = 1_700_000_000_000;
 const clock = (): number => now;
 
 const a = new RelayNode(createIdentity(), { now: clock });
-const b = new RelayNode(createIdentity(), { now: clock, rateLimit: { capacity: 3, refillPerSecond: 1 } });
+// B's quarantine threshold is lowered for the demo so the rate-limit retry
+// sequence below stays visible before reputation quarantine kicks in.
+const b = new RelayNode(createIdentity(), { now: clock, rateLimit: { capacity: 3, refillPerSecond: 1 }, reputation: { quarantineThreshold: 40 } });
 const c = new RelayNode(createIdentity(), { now: clock });
 a.connect(b);
 b.connect(c);
@@ -45,6 +47,18 @@ const limited = createEnvelope(a.identity, { to: c.nodeId, payload: { n: 7 }, ts
 console.log(`burst demo-7 at B: ${JSON.stringify(b.receive(limited, a.nodeId))}`);
 now += 1000;
 console.log(`demo-7 retried after 1s: ${b.receive(limited, a.nodeId).status}`);
+
+// The tamper, replay, stale, and rate-limit drops above docked A's score
+// at B. One more forgery pushes it below the threshold and quarantines A:
+// even valid mail is dropped by name until the cooldown expires.
+console.log(`A reputation at B: ${JSON.stringify(b.reputationOf(a.nodeId))}`);
+const forged = { ...createEnvelope(a.identity, { to: c.nodeId, payload: { n: 8 }, ts: now, nonce: "demo-8" }), payload: { n: 8000 } };
+console.log(`another forgery at B: ${JSON.stringify(b.receive(forged, a.nodeId))}`);
+const valid = createEnvelope(a.identity, { to: c.nodeId, payload: { n: 9 }, ts: now, nonce: "demo-9" });
+console.log(`valid envelope while quarantined: ${JSON.stringify(b.receive(valid, a.nodeId))}`);
+now += 60_000;
+const afterCooldown = createEnvelope(a.identity, { to: c.nodeId, payload: { n: 10 }, ts: now, nonce: "demo-10" });
+console.log(`valid envelope after cooldown: ${b.receive(afterCooldown, a.nodeId).status} (A reputation: ${JSON.stringify(b.reputationOf(a.nodeId))})`);
 
 console.log(`final B stats: ${JSON.stringify(b.stats())}`);
 console.log(`C received payloads: ${received.join(" | ")}`);

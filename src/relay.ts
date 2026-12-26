@@ -3,6 +3,7 @@ import { parseEnvelope, verifyEnvelopeSignature, type SignedEnvelope } from "./e
 import { parsePeerInfo, peerInfoOf, type NodeIdentity, type PeerInfo } from "./identity.js";
 import { ReplayWindow } from "./replay.js";
 import { TokenBucket, type TokenBucketOptions } from "./ratelimit.js";
+import { PeerReputationTracker, type PeerReputationSnapshot, type ReputationOptions } from "./reputation.js";
 
 export type DropReason =
   | "invalid-envelope"
@@ -10,7 +11,8 @@ export type DropReason =
   | "stale-timestamp"
   | "bad-signature"
   | "replay"
-  | "rate-limited";
+  | "rate-limited"
+  | "quarantined";
 
 export type ReceiveVerdict =
   | { readonly status: "delivered"; readonly envelope: SignedEnvelope }
@@ -27,6 +29,9 @@ export interface RelayStats {
   droppedBadSignature: number;
   droppedReplay: number;
   droppedRateLimited: number;
+  droppedQuarantined: number;
+  /** Per-peer reputation snapshots (score after decay) at stats() time. */
+  reputation: PeerReputationSnapshot[];
 }
 
 export interface RelayNodeOptions {
@@ -36,6 +41,8 @@ export interface RelayNodeOptions {
   readonly maxSkewMs?: number;
   /** Per-sender token bucket. Default capacity 20, refill 5/s. */
   readonly rateLimit?: TokenBucketOptions;
+  /** Peer reputation and quarantine tuning. Defaults: see PeerReputationTracker. */
+  readonly reputation?: ReputationOptions;
 }
 
 interface KnownPeer {
@@ -66,8 +73,11 @@ export class RelayNode {
   readonly #links = new Map<string, RelayNode>();
   readonly #buckets = new Map<string, TokenBucket>();
   readonly #replay: ReplayWindow;
+  readonly #reputation: PeerReputationTracker;
+  /** How each accepted (sender, nonce) first arrived, for replay attribution. */
+  readonly #acceptedVia = new Map<string, { via: string | undefined; ts: number }>();
   readonly #handlers: MessageHandler[] = [];
-  readonly #stats: RelayStats = {
+  readonly #stats: Omit<RelayStats, "reputation"> = {
     delivered: 0,
     forwarded: 0,
     droppedInvalid: 0,
@@ -76,6 +86,7 @@ export class RelayNode {
     droppedBadSignature: 0,
     droppedReplay: 0,
     droppedRateLimited: 0,
+    droppedQuarantined: 0,
   };
 
   constructor(identity: NodeIdentity, options: RelayNodeOptions = {}) {
@@ -87,6 +98,7 @@ export class RelayNode {
     // Nonces are remembered for twice the acceptance window, so an envelope
     // replayed at the last acceptable instant is still recognized.
     this.#replay = new ReplayWindow(this.#maxSkewMs * 2);
+    this.#reputation = new PeerReputationTracker(options.reputation ?? {});
   }
 
   get nodeId(): string {
@@ -102,7 +114,12 @@ export class RelayNode {
   }
 
   stats(): RelayStats {
-    return { ...this.#stats };
+    return { ...this.#stats, reputation: this.#reputation.snapshots(this.#now()) };
+  }
+
+  /** Reputation snapshot for one peer, or undefined when it has no history here. */
+  reputationOf(peerId: string): PeerReputationSnapshot | undefined {
+    return this.#reputation.snapshot(peerId, this.#now());
   }
 
   /** Peer ids this node can verify signatures for (registered, not necessarily linked). */
@@ -187,10 +204,22 @@ export class RelayNode {
   }
 
   /**
-   * The relay decision chain, in order: shape → sender registration →
-   * time window → signature → replay peek → rate limit → record nonce →
-   * deliver and/or forward. Every rejection is counted by reason; nothing
-   * is forwarded before its signature verifies.
+   * The relay decision chain, in order: shape → quarantine → sender
+   * registration → time window → signature → replay peek → rate limit →
+   * record nonce → deliver and/or forward. Every rejection is counted by
+   * reason and, where attribution is sound, docked against peer
+   * reputation; nothing is forwarded before its signature verifies.
+   *
+   * Attribution: unauthenticated drops (bad signature, stale timestamp)
+   * dock the peer that delivered the envelope (`viaNodeId`, falling back
+   * to the claimed sender for direct delivery), never the claimed sender
+   * alone — otherwise forged envelopes could frame a victim into
+   * quarantine. Authenticated drops (rate limit) and accepted envelopes
+   * credit/dock the verified sender. A replay is penalized only when the
+   * originator itself re-delivers an envelope this node first accepted
+   * directly from that originator: a duplicate arriving via a third peer,
+   * or a direct copy that merely lost the flood race to a relayed copy,
+   * is ordinary flood deduplication and is not penalized.
    */
   receive(candidate: unknown, viaNodeId?: string): ReceiveVerdict {
     const parsed = parseEnvelope(candidate);
@@ -199,6 +228,15 @@ export class RelayNode {
       return { status: "dropped", reason: "invalid-envelope", detail: parsed.reason };
     }
     const envelope = parsed.envelope;
+    const now = this.#now();
+    // Quarantine is checked before any verification work: a quarantined
+    // delivering peer, or a quarantined claimed sender, is dropped by name
+    // and the attempt neither extends the cooldown nor docks more score.
+    if ((viaNodeId !== undefined && this.#reputation.isQuarantined(viaNodeId, now)) || this.#reputation.isQuarantined(envelope.from, now)) {
+      this.#stats.droppedQuarantined += 1;
+      return { status: "dropped", reason: "quarantined" };
+    }
+    const deliverer = viaNodeId ?? envelope.from;
 
     const sender = envelope.from === this.nodeId ? null : this.#peers.get(envelope.from);
     if (envelope.from !== this.nodeId && sender === undefined) {
@@ -206,28 +244,39 @@ export class RelayNode {
       return { status: "dropped", reason: "unknown-sender" };
     }
 
-    const now = this.#now();
     if (Math.abs(now - envelope.ts) > this.#maxSkewMs) {
       this.#stats.droppedStale += 1;
+      if (deliverer !== this.nodeId) this.#reputation.recordDrop(deliverer, "stale-timestamp", now);
       return { status: "dropped", reason: "stale-timestamp" };
     }
 
     const senderKey = envelope.from === this.nodeId ? this.identity.publicKey : (sender as KnownPeer).publicKey;
     if (!verifyEnvelopeSignature(envelope, senderKey)) {
       this.#stats.droppedBadSignature += 1;
+      if (deliverer !== this.nodeId) this.#reputation.recordDrop(deliverer, "bad-signature", now);
       return { status: "dropped", reason: "bad-signature" };
     }
 
     if (this.#replay.has(envelope.from, envelope.nonce, now)) {
       this.#stats.droppedReplay += 1;
+      const firstVia = this.#acceptedVia.get(`${envelope.from}:${envelope.nonce}`)?.via;
+      if (envelope.from !== this.nodeId && viaNodeId === envelope.from && firstVia === envelope.from) {
+        this.#reputation.recordDrop(envelope.from, "replay", now);
+      }
       return { status: "dropped", reason: "replay" };
     }
 
     if (!this.#bucketFor(envelope.from, now).tryConsume(now)) {
       this.#stats.droppedRateLimited += 1;
+      if (envelope.from !== this.nodeId) this.#reputation.recordDrop(envelope.from, "rate-limited", now);
       return { status: "dropped", reason: "rate-limited" };
     }
     this.#replay.record(envelope.from, envelope.nonce, envelope.ts);
+    this.#acceptedVia.set(`${envelope.from}:${envelope.nonce}`, { via: viaNodeId, ts: envelope.ts });
+    for (const [key, entry] of this.#acceptedVia) {
+      if (now - entry.ts > this.#maxSkewMs * 2) this.#acceptedVia.delete(key);
+    }
+    if (envelope.from !== this.nodeId) this.#reputation.recordAccepted(envelope.from, now);
 
     const forMe = envelope.to === null || envelope.to === this.nodeId;
     if (forMe) this.#deliver(envelope);

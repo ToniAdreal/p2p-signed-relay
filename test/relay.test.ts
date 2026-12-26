@@ -225,3 +225,130 @@ test("a node refuses to originate another identity's envelope", () => {
   const foreign = createEnvelope(b.identity, { to: null, payload: 1, ts: T0, nonce: "f1" });
   assert.throws(() => a.send(foreign), /own identity/);
 });
+
+test("reputation: forged signatures accumulate into quarantine, then valid mail is dropped by name", () => {
+  const clock = makeClock();
+  const { a, b, c } = chain(clock);
+  const good = createEnvelope(a.identity, { to: c.nodeId, payload: 1, ts: T0, nonce: "q0" });
+  // Two forgeries dock 25 each: score 50 is not below the threshold yet.
+  for (const n of ["q1", "q2"]) {
+    assert.deepEqual(b.receive({ ...good, nonce: n, payload: 999 }, a.nodeId), { status: "dropped", reason: "bad-signature" });
+  }
+  assert.equal(b.reputationOf(a.nodeId)?.score, 50);
+  assert.equal(b.reputationOf(a.nodeId)?.quarantined, false);
+  // The third forgery crosses below 50 and quarantines A at B.
+  assert.deepEqual(b.receive({ ...good, nonce: "q3", payload: 999 }, a.nodeId), { status: "dropped", reason: "bad-signature" });
+  const snapshot = b.reputationOf(a.nodeId);
+  assert.equal(snapshot?.score, 25);
+  assert.equal(snapshot?.quarantined, true);
+  assert.equal(snapshot?.quarantineUntil, T0 + 60_000);
+  assert.equal(snapshot?.dropsByReason["bad-signature"], 3);
+  // Even a perfectly valid envelope from A is now dropped as quarantined,
+  // and knocking does not extend the cooldown or dock further score.
+  assert.deepEqual(b.receive(good, a.nodeId), { status: "dropped", reason: "quarantined" });
+  clock.advance(30_000);
+  assert.deepEqual(b.receive(good, a.nodeId), { status: "dropped", reason: "quarantined" });
+  assert.equal(b.reputationOf(a.nodeId)?.quarantineUntil, T0 + 60_000);
+  assert.equal(b.stats().droppedQuarantined, 2);
+  // Quarantine is B's local judgement: C never saw the forgeries and still
+  // accepts A directly.
+  const direct = createEnvelope(a.identity, { to: c.nodeId, payload: 2, ts: clock.now(), nonce: "q4" });
+  assert.equal(c.receive(direct, a.nodeId).status, "delivered");
+});
+
+test("reputation: quarantine expires, peer returns at the floor score, legit mail earns back", () => {
+  const clock = makeClock();
+  const a = new RelayNode(createIdentity(), { now: clock.now });
+  const b = new RelayNode(createIdentity(), { now: clock.now, reputation: { quarantineMs: 10_000, decayPerSecond: 0 } });
+  a.connect(b);
+  const good = createEnvelope(a.identity, { to: b.nodeId, payload: 1, ts: T0, nonce: "e0" });
+  for (const n of ["e1", "e2", "e3"]) b.receive({ ...good, nonce: n, payload: 9 }, a.nodeId);
+  assert.equal(b.reputationOf(a.nodeId)?.quarantined, true);
+  clock.advance(9_999);
+  assert.deepEqual(b.receive(good, a.nodeId), { status: "dropped", reason: "quarantined" });
+  clock.advance(1); // cooldown over exactly at quarantineUntil
+  const fresh = createEnvelope(a.identity, { to: b.nodeId, payload: 2, ts: clock.now(), nonce: "e4" });
+  assert.equal(b.receive(fresh, a.nodeId).status, "delivered");
+  // Returned at the floor (50, not the pre-quarantine 25), +1 for the accept.
+  assert.equal(b.reputationOf(a.nodeId)?.score, 51);
+  assert.equal(b.reputationOf(a.nodeId)?.quarantined, false);
+  assert.equal(b.reputationOf(a.nodeId)?.accepted, 1);
+});
+
+test("reputation: one peer's quarantine does not affect another peer", () => {
+  const clock = makeClock();
+  const { a, b, c } = chain(clock);
+  const good = createEnvelope(a.identity, { to: b.nodeId, payload: 1, ts: T0, nonce: "i0" });
+  for (const n of ["i1", "i2", "i3"]) b.receive({ ...good, nonce: n, payload: 9 }, a.nodeId);
+  assert.equal(b.reputationOf(a.nodeId)?.quarantined, true);
+  const fromC = createEnvelope(c.identity, { to: b.nodeId, payload: "c", ts: T0, nonce: "i4" });
+  assert.equal(b.receive(fromC, c.nodeId).status, "delivered");
+  assert.equal(b.reputationOf(c.nodeId)?.score, 100); // capped at initial
+});
+
+test("reputation: forgeries cannot frame a victim — the delivering peer is docked, not the claimed sender", () => {
+  const clock = makeClock();
+  const { a, b, c } = chain(clock);
+  const mallory = createIdentity();
+  b.registerPeer(peerInfoOf(mallory));
+  // Mallory forges envelopes claiming to be A and delivers them herself.
+  const claimed = createEnvelope(a.identity, { to: c.nodeId, payload: 1, ts: T0, nonce: "fr1" });
+  for (const n of ["fr1", "fr2", "fr3"]) {
+    assert.deepEqual(b.receive({ ...claimed, nonce: n, payload: 999 }, mallory.nodeId), { status: "dropped", reason: "bad-signature" });
+  }
+  assert.equal(b.reputationOf(mallory.nodeId)?.quarantined, true);
+  assert.equal(b.reputationOf(a.nodeId), undefined); // A has no history at B
+  const legit = createEnvelope(a.identity, { to: c.nodeId, payload: 2, ts: T0, nonce: "fr4" });
+  assert.equal(b.receive(legit, a.nodeId).status, "forwarded");
+});
+
+test("reputation: originator replay is penalized, flood-duplicate replay via a third peer is not", () => {
+  const clock = makeClock();
+  const { a, b, c } = chain(clock);
+  a.connect(c); // triangle: flood duplicates arrive via third peers
+  a.send(createEnvelope(a.identity, { to: null, payload: "all", ts: T0, nonce: "fd1" }));
+  // Nobody was docked for the dedupe drops the flood produced.
+  for (const node of [a, b, c]) {
+    for (const snap of node.stats().reputation) assert.equal(snap.penalizedDrops, 0);
+  }
+  // The originator re-delivering its own accepted envelope is penalized.
+  const env = createEnvelope(a.identity, { to: c.nodeId, payload: 1, ts: T0, nonce: "fd2" });
+  assert.equal(b.receive(env, a.nodeId).status, "forwarded");
+  const before = b.reputationOf(a.nodeId)?.score ?? 100;
+  assert.deepEqual(b.receive(env, a.nodeId), { status: "dropped", reason: "replay" });
+  assert.equal(b.reputationOf(a.nodeId)?.score, before - 20);
+  assert.equal(b.reputationOf(a.nodeId)?.dropsByReason.replay, 1);
+});
+
+test("reputation tracker: decay toward initial is linear and recomputable, weights are configurable", async () => {
+  const { PeerReputationTracker } = await import("../src/index.js");
+  const tracker = new PeerReputationTracker({ decayPerSecond: 0.1, quarantineMs: 3_600_000 });
+  tracker.recordDrop("peer", "bad-signature", T0);
+  tracker.recordDrop("peer", "bad-signature", T0);
+  tracker.recordDrop("peer", "bad-signature", T0);
+  assert.equal(tracker.snapshot("peer", T0)?.score, 25);
+  // 100 s at 0.1 points/s earns back exactly 10, even inside quarantine.
+  assert.equal(tracker.snapshot("peer", T0 + 100_000)?.score, 35);
+  assert.equal(tracker.snapshot("peer", T0 + 100_000)?.quarantined, true);
+  // Decay never overshoots the initial score.
+  assert.equal(tracker.snapshot("peer", T0 + 10_000_000)?.score, 100);
+
+  const custom = new PeerReputationTracker({ penalties: { "stale-timestamp": 60 }, decayPerSecond: 0 });
+  assert.equal(custom.recordDrop("p", "stale-timestamp", T0), true); // 100-60=40 < 50
+  assert.equal(custom.isQuarantined("p", T0), true);
+  assert.throws(() => new PeerReputationTracker({ quarantineThreshold: 101 }), RangeError);
+  assert.throws(() => new PeerReputationTracker({ penalties: { replay: -1 } }), RangeError);
+});
+
+test("reputation: stale timestamps dock lightly and stats expose snapshots", () => {
+  const clock = makeClock();
+  const { a, b, c } = chain(clock);
+  const stale = createEnvelope(a.identity, { to: c.nodeId, payload: 1, ts: T0 - 60_001, nonce: "st1" });
+  assert.deepEqual(b.receive(stale, a.nodeId), { status: "dropped", reason: "stale-timestamp" });
+  assert.equal(b.reputationOf(a.nodeId)?.score, 95);
+  const stats = b.stats();
+  assert.equal(stats.droppedQuarantined, 0);
+  assert.equal(stats.reputation.length, 1);
+  assert.equal(stats.reputation[0]?.peerId, a.nodeId);
+  assert.equal(stats.reputation[0]?.dropsByReason["stale-timestamp"], 1);
+});

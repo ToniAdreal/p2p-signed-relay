@@ -27,3 +27,9 @@ export {
   type RelayNodeOptions,
   type RelayStats,
 } from "./relay.js";
+export {
+  PeerReputationTracker,
+  type PeerReputationSnapshot,
+  type PenalizedDropReason,
+  type ReputationOptions,
+} from "./reputation.js";
